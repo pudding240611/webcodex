@@ -204,6 +204,50 @@ async fn project_validation_governance_preserves_trusted_handoff_cap() {
 }
 
 #[tokio::test]
+async fn list_jobs_exposes_the_requested_project_validation_action() {
+    let runtime = setup(1).await;
+    let action = ProjectValidationAction::FormatCheck;
+    let auth = auth_context(None, true);
+    let task = tokio::spawn({
+        let runtime = runtime.clone();
+        let auth = auth.clone();
+        async move {
+            runtime
+                .dispatch_with_auth(call(action, None), Some(&auth))
+                .await
+        }
+    });
+    let (_, job_id) = reply_plan(&runtime, "rust", action).await;
+    let pending = task.await.unwrap();
+    assert!(pending.success, "{pending:?}");
+    assert_eq!(pending.output["execution_state"], "pending");
+    assert_eq!(
+        pending.output["continuation"]["arguments"]["items"][0]["job_id"],
+        job_id
+    );
+
+    let project = agent_test_project_id("project-validation");
+    let result = runtime
+        .dispatch_with_auth(
+            ToolCall::ListJobs {
+                project: Some(project.clone()),
+                limit: None,
+                status: None,
+                session_id: None,
+            },
+            Some(&auth),
+        )
+        .await;
+    assert!(result.success, "{result:?}");
+    let job = &result.output["jobs"][0];
+    assert_eq!(job["job_id"], job_id);
+    assert_eq!(job["project"], project);
+    assert!(job.get("session_id").is_none());
+    assert_eq!(job["validation"]["action"], "format_check");
+    assert_eq!(job["validation"]["source_state"]["freshness"], "unproven");
+}
+
+#[tokio::test]
 async fn project_validation_fast_rust_check_records_resolved_evidence() {
     let runtime = setup(500).await;
     let session = runtime

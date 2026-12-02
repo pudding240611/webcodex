@@ -2064,6 +2064,16 @@ fn job_summary_schema() -> Value {
             "duration_ms": nullable_schema("integer", "Job duration in milliseconds, when available."),
             "elapsed_secs": nullable_schema("integer", "Elapsed job runtime in seconds, when available."),
             "exit_code": nullable_schema("integer", "Process exit code, when available."),
+            "validation": {
+                "type": "object",
+                "description": "Compact validation metadata for this Job.",
+                "properties": {
+                    "action": typed_host_schema::<webcodex_core::project_validation::ProjectValidationAction>(),
+                    "source_state": super::common::validation_source_state_schema()
+                },
+                "required": ["source_state"],
+                "additionalProperties": false
+            },
             "command_execution_state": job_command_execution_state_schema(),
             "structured_execution": job_structured_execution_metadata_schema(),
             "activity": job_activity_schema(),

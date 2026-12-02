@@ -4214,6 +4214,26 @@ fn structured_validation_sparse_assertion_never_weakens_rejection_or_uncertainty
     }
 }
 
+#[test]
+fn list_jobs_schema_accepts_the_requested_validation_action() {
+    let schema = output_schema_for_tool("list_jobs");
+    let validation = schema
+        .pointer("/properties/output/properties/jobs/items/properties/validation")
+        .expect("list_jobs validation summary schema");
+    let mut row = json!({
+        "source_state": {
+            "freshness": "unproven",
+            "observed_mutation_fence": "unknown",
+        }
+    });
+
+    test_support::validate_schema_instance(&row, validation).unwrap();
+    row["action"] = json!("format_check");
+    test_support::validate_schema_instance(&row, validation).unwrap();
+    row["action"] = json!("format");
+    assert!(test_support::validate_schema_instance(&row, validation).is_err());
+}
+
 fn retained_structured_execution_object(tool: &str) -> Value {
     let schema = output_schema_for_tool(tool);
     let node = match tool {

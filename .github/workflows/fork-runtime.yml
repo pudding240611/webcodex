@@ -1,0 +1,292 @@
+name: Build fork runtime
+
+"on":
+  push:
+    branches: [personal/zxcz-adapt, build/runtime]
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: Native platform to package
+        type: choice
+        default: linux-x64
+        options: [linux-x64, linux-arm64, darwin-arm64, all]
+      version:
+        description: Fork version such as 0.5.2-fork.1, or blank for automatic
+        type: string
+      publish:
+        description: Publish a GitHub prerelease
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  select:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.metadata.outputs.matrix }}
+      version: ${{ steps.metadata.outputs.version }}
+      built_at: ${{ steps.metadata.outputs.built_at }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Select platforms and version
+        id: metadata
+        env:
+          REQUESTED_PLATFORM: ${{ inputs.platform }}
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          platform="$REQUESTED_PLATFORM"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            platform=$(cat .github/fork-runtime-platform)
+            if [[ "$GITHUB_REF" == refs/heads/build/runtime && "$platform" != linux-x64 && "$platform" != all ]]; then
+              echo '::error::Push releases must include linux-x64.'
+              exit 1
+            fi
+          fi
+          matrix=$(jq -cen --arg platform "$platform" '
+            [
+              {key: "linux-x64", runner: "ubuntu-24.04", target: "x86_64-unknown-linux-gnu"},
+              {key: "linux-arm64", runner: "ubuntu-24.04-arm", target: "aarch64-unknown-linux-gnu"},
+              {key: "darwin-arm64", runner: "macos-15", target: "aarch64-apple-darwin"}
+            ] | map(select(.key == $platform or $platform == "all"))
+              | if length > 0 then {include: .} else error("Choose linux-x64, linux-arm64, darwin-arm64, or all.") end
+          ')
+          version="$REQUESTED_VERSION"
+          if [[ -z "$version" ]]; then
+            base=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+            version="$base-fork.$GITHUB_RUN_NUMBER"
+          fi
+          if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-fork\.(0|[1-9][0-9]*)$ ]]; then
+            echo '::error::Use a fork version in the form X.Y.Z-fork.N.'
+            exit 1
+          fi
+          printf 'matrix=%s\nversion=%s\nbuilt_at=%s\n' "$matrix" "$version" "$(git show -s --format=%ct HEAD)" >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: select
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          key: fork-runtime-test
+      - name: Install Linux test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake perl pkg-config libssl-dev ripgrep
+      - name: Test server, tool contracts, CLI, and Runner
+        run: |
+          cargo test --locked -p webcodex -p webcodex-tool-contracts --lib
+          cargo test --locked -p webcodex-cli -p webcodex-runner
+
+  build:
+    needs: select
+    name: Runtime (${{ matrix.key }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.select.outputs.matrix) }}
+    env:
+      RESOURCE_KEY: ${{ matrix.key }}
+      RUST_TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.select.outputs.version }}
+      WEBCODEX_BUILT_AT: ${{ needs.select.outputs.built_at }}
+      WEBCODEX_GIT_COMMIT: ${{ github.sha }}
+      WEBCODEX_GIT_DIRTY: "false"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          key: fork-runtime-build-${{ matrix.key }}
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake perl pkg-config libssl-dev
+
+      - name: Set the fork version in the build checkout
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          manifest = Path("Cargo.toml")
+          version = os.environ["VERSION"]
+          updated, count = re.subn(
+              r'(\[workspace\.package\]\nversion = )"[^"]+"',
+              lambda match: f'{match[1]}"{version}"',
+              manifest.read_text(),
+          )
+          if count != 1:
+              raise SystemExit("Could not stamp the Cargo workspace version")
+          manifest.write_text(updated)
+          PY
+          cargo update --workspace
+
+      - name: Build, package, and smoke-test the native runtime
+        run: |
+          set -euo pipefail
+          test "$(rustc -vV | sed -n 's/^host: //p')" = "$RUST_TARGET"
+          cargo build --locked --release -p webcodex -p webcodex-cli -p webcodex-runner
+          archive="webcodex-$VERSION-$RESOURCE_KEY.tar.gz"
+          binaries=(webcodex webcodex-server webcodex-runner)
+          mkdir -p release
+          COPYFILE_DISABLE=1 tar -czf "release/$archive" -C target/release "${binaries[@]}"
+          diff -u <(printf '%s\n' "${binaries[@]}") <(tar -tzf "release/$archive")
+          smoke=$(mktemp -d)
+          trap 'rm -rf "$smoke"' EXIT
+          tar -xzf "release/$archive" -C "$smoke"
+          for binary in "${binaries[@]}"; do
+            actual=$("$smoke/$binary" --version)
+            expected="$binary $VERSION (commit $WEBCODEX_GIT_COMMIT, dirty=false, built_at=$WEBCODEX_BUILT_AT)"
+            if [[ "$actual" != "$expected" ]]; then
+              printf 'Unexpected %s identity: %s\n' "$binary" "$actual" >&2
+              exit 1
+            fi
+          done
+          (cd release && shasum -a 256 "$archive" > SHA256SUMS)
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fork-runtime-${{ matrix.key }}
+          path: release/
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
+  publish:
+    needs: [select, test, build]
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/build/runtime') || (github.event_name == 'workflow_dispatch' && inputs.publish)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    concurrency:
+      group: fork-runtime-release-${{ needs.select.outputs.version }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: fork-runtime-*
+          path: release
+
+      - name: Verify assets and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.select.outputs.version }}
+          MATRIX: ${{ needs.select.outputs.matrix }}
+        working-directory: release
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          api="repos/$GH_REPO"
+          platforms=$(jq -er '.include[].key' <<< "$MATRIX" | LC_ALL=C sort)
+          diff -u <(printf '%s\n' "$platforms" | sed 's/^/fork-runtime-/') \
+            <(find . -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort)
+          archives=()
+          while IFS= read -r platform; do
+            archive="webcodex-$VERSION-$platform.tar.gz"
+            directory="fork-runtime-$platform"
+            diff -u <(printf 'SHA256SUMS\n%s\n' "$archive") \
+              <(find "$directory" -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort)
+            (cd "$directory" && sha256sum "$archive" | diff -u SHA256SUMS -)
+            mv "$directory/$archive" "$archive"
+            archives+=("$archive")
+          done <<< "$platforms"
+          sha256sum "${archives[@]}" > SHA256SUMS
+          assets=("${archives[@]}" SHA256SUMS)
+          expected_names=$(printf '%s\n' "${assets[@]}" | jq -Rsc 'split("\n")[:-1] | sort')
+
+          scratch=$(mktemp -d)
+          trap 'rm -rf "$scratch"' EXIT
+          # Only a confirmed 404 permits creating a missing ref or release.
+          fetch() {
+            local code
+            code=$(curl -sS --max-time 30 -o "$scratch/response.json" -w '%{http_code}' \
+              -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
+              "$GITHUB_API_URL/$api/$1") || exit 1
+            case "$code" in
+              200) return 0 ;;
+              404) return 1 ;;
+              *) echo "::error::GitHub lookup for $1 returned HTTP $code." >&2; exit 1 ;;
+            esac
+          }
+          release_json() {
+            gh api --paginate --slurp "$api/releases?per_page=100" |
+              jq -c --arg tag "$tag" '[.[][] | select(.tag_name == $tag)] | if length < 2 then .[0] else error("Duplicate fork releases") end'
+          }
+          verify_assets() {
+            jq -e --argjson names "$expected_names" --arg tag "$tag" '
+              .tag_name == $tag and .prerelease and
+              (.assets | map(.name) | sort) == $names and
+              all(.assets[]; .state == "uploaded" and (.digest // "" | test("^sha256:[0-9a-f]{64}$")))
+            ' >/dev/null
+          }
+
+          if fetch "releases/tags/$tag"; then
+            release=$(cat "$scratch/response.json")
+          else
+            # The tag endpoint may omit a draft left by an interrupted upload.
+            release=$(release_json)
+          fi
+          if fetch "git/ref/tags/$tag"; then
+            jq -e --arg sha "$GITHUB_SHA" '.object.type == "commit" and .object.sha == $sha' "$scratch/response.json" >/dev/null
+          else
+            [[ "$release" == null ]]
+            gh api --method POST "$api/git/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" >/dev/null
+          fi
+
+          if [[ "$release" == null ]]; then
+            gh release create "$tag" --verify-tag --draft --prerelease --latest=false \
+              --title "$tag" --notes "Fork runtime archives from $GITHUB_SHA."
+            release=$(release_json)
+          fi
+          if jq -e '.draft == false' <<< "$release" >/dev/null; then
+            verify_assets <<< "$release"
+            gh release download "$tag" --pattern SHA256SUMS --output "$scratch/SHA256SUMS"
+            published_digest=$(jq -er '.assets[] | select(.name == "SHA256SUMS") | .digest' <<< "$release")
+            [[ "sha256:$(sha256sum "$scratch/SHA256SUMS" | cut -d ' ' -f 1)" == "$published_digest" ]]
+            jq -r '.assets[] | select(.name != "SHA256SUMS") | "\(.digest | ltrimstr("sha256:"))  \(.name)"' <<< "$release" |
+              LC_ALL=C sort | diff -u - <(LC_ALL=C sort "$scratch/SHA256SUMS")
+            echo "Verified existing release $tag at $GITHUB_SHA."
+            exit 0
+          fi
+
+          # An interrupted draft may contain a subset of these assets.
+          jq -e --argjson names "$expected_names" --arg tag "$tag" \
+            '.tag_name == $tag and .draft and .prerelease and
+             ([.assets[].name] - $names | length == 0)' <<< "$release" >/dev/null
+          release_id=$(jq -er '.id' <<< "$release")
+          gh release upload "$tag" "${assets[@]}" --clobber
+          release=$(gh api "$api/releases/$release_id")
+          verify_assets <<< "$release"
+          for asset in "${assets[@]}"; do
+            digest=$(sha256sum "$asset" | cut -d ' ' -f 1)
+            jq -e --arg name "$asset" --arg digest "sha256:$digest" \
+              'any(.assets[]; .name == $name and .digest == $digest)' <<< "$release" >/dev/null
+          done
+          gh api --method PATCH "$api/releases/$release_id" -F draft=false -f make_latest=false |
+            jq -e --arg tag "$tag" '.tag_name == $tag and .draft == false and .prerelease' >/dev/null

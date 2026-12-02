@@ -2045,6 +2045,13 @@ impl ToolRuntime {
             .iter()
             .map(|job| {
                 let mut summary = self.model_job_summary_value(job);
+                if let Some(provenance) = job
+                    .validation
+                    .as_ref()
+                    .and_then(|metadata| metadata.project_validation.as_ref())
+                {
+                    summary["validation"]["action"] = json!(provenance.request.action);
+                }
                 summary["command_summary"] = json!(job.command_preview);
                 if let Some(fields) = summary.as_object_mut() {
                     fields.retain(|_, value| !value.is_null());
